@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import ipaddress
 import math
 import socket
 import struct
+import threading
 import time
 
 
 DEFAULT_QUERY_PORT = 27015
+DNS_CACHE_SECONDS = 300.0
 A2S_INFO_REQUEST = b"\xff\xff\xff\xffTSource Engine Query\x00"
 SINGLE_PACKET_HEADER = -1
 SPLIT_PACKET_HEADER = -2
@@ -53,6 +56,7 @@ class ServerInfo:
     spectator_name: str = ""
     keywords: str = ""
     game_id: int | None = None
+    round_trips: int = 0
 
     @property
     def visible_players(self) -> int:
@@ -183,34 +187,78 @@ def parse_challenge_response(data: bytes) -> bytes:
 
 
 class A2SClient:
-    def __init__(self, socket_factory=socket.socket):
+    def __init__(self, socket_factory=socket.socket, resolver=socket.getaddrinfo,
+                 resolve_ttl_seconds: float = DNS_CACHE_SECONDS):
         self._socket_factory = socket_factory
+        self._resolver = resolver
+        self._resolve_ttl = resolve_ttl_seconds
+        self._lock = threading.Lock()
+        # Challenge per resolved endpoint: sending it with the first packet saves one round trip.
+        self._challenges: dict[tuple[str, int], bytes] = {}
+        self._resolved: dict[tuple[str, int], tuple[tuple[str, int], float]] = {}
 
     def query_info(self, address: ServerAddress, timeout: float = 0.5) -> ServerInfo:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("A2S timeout must be positive and finite.")
         started_at = time.perf_counter()
-        with self._socket_factory(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(timeout)
-            # Connected UDP filters other senders. Each query has a fresh socket
-            # so a late response from a timed-out query cannot report a stale slot.
-            sock.connect(address.endpoint())
-            request = A2S_INFO_REQUEST
-            for _ in range(4):
-                remaining = timeout - (time.perf_counter() - started_at)
-                if remaining <= 0:
-                    raise TimeoutError("A2S query timed out.")
-                sock.settimeout(remaining)
-                sock.send(request)
-                data = sock.recv(65535)
-                if not _is_challenge(data):
-                    break
-                request = A2S_INFO_REQUEST + parse_challenge_response(data)
-            else:
-                raise A2SProtocolError("Too many A2S challenge responses.")
+        endpoint = self._resolve(address)
+        with self._lock:
+            cached_challenge = self._challenges.get(endpoint)
+        round_trips = 0
+        try:
+            with self._socket_factory(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                # Connected UDP filters other senders. Each query has a fresh socket
+                # so a late response from a timed-out query cannot report a stale slot.
+                sock.connect(endpoint)
+                request = A2S_INFO_REQUEST + (cached_challenge or b"")
+                for _ in range(4):
+                    remaining = timeout - (time.perf_counter() - started_at)
+                    if remaining <= 0:
+                        raise TimeoutError("A2S query timed out.")
+                    sock.settimeout(remaining)
+                    sock.send(request)
+                    data = sock.recv(65535)
+                    round_trips += 1
+                    if not _is_challenge(data):
+                        break
+                    challenge = parse_challenge_response(data)
+                    with self._lock:
+                        self._challenges[endpoint] = challenge
+                    request = A2S_INFO_REQUEST + challenge
+                else:
+                    raise A2SProtocolError("Too many A2S challenge responses.")
+        except (OSError, A2SProtocolError):
+            if cached_challenge is not None and round_trips == 0:
+                # A server that silently drops stale challenges must not time out forever.
+                with self._lock:
+                    if self._challenges.get(endpoint) == cached_challenge:
+                        del self._challenges[endpoint]
+            raise
 
         ping_ms = (time.perf_counter() - started_at) * 1000.0
-        return parse_info_response(data, ping_ms=ping_ms)
+        return replace(parse_info_response(data, ping_ms=ping_ms), round_trips=round_trips)
+
+    def _resolve(self, address: ServerAddress) -> tuple[str, int]:
+        try:
+            ipaddress.IPv4Address(address.host)
+        except ValueError:
+            pass
+        else:
+            return address.endpoint()
+        key = address.endpoint()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._resolved.get(key)
+        if cached is not None and cached[1] > now:
+            return cached[0]
+        results = self._resolver(address.host, address.port, socket.AF_INET, socket.SOCK_DGRAM)
+        if not results:
+            raise OSError(f"Could not resolve {address.host}.")
+        endpoint = results[0][4][:2]
+        with self._lock:
+            self._resolved[key] = (endpoint, now + self._resolve_ttl)
+        return endpoint
 
 
 def _parse_extra_data_flags(reader: ByteReader, info: ServerInfo) -> ServerInfo:

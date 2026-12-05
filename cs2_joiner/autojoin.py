@@ -73,9 +73,10 @@ def format_server_scan_message(info: ServerInfo, threshold_players: int = 63) ->
     else:
         status = "WAIT"
 
+    round_trips = f", {info.round_trips} RTT" if info.round_trips else ""
     return (
         f"Scan {status}: {info.players}/{info.max_players} "
-        f"on {info.map_name} ({info.ping_ms:.1f} ms)"
+        f"on {info.map_name} ({info.ping_ms:.1f} ms{round_trips})"
     )
 
 
